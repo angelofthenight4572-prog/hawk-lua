@@ -1,0 +1,824 @@
+
+
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Lua + Espaço Estrelado (Canvas)</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body {
+      margin: 0; height: 100%; overflow: hidden;
+      background: #050610;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    }
+    canvas { display:block; width:100vw; height:100vh; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  // ---------- Utils ----------
+  const rand = (a=0,b=1)=> a + Math.random()*(b-a);
+  const clamp = (v,a,b)=> Math.max(a, Math.min(b,v));
+  const lerp = (a,b,t)=> a+(b-a)*t;
+
+  // Seeded RNG
+  function mulberry32(seed){
+    let t = seed >>> 0;
+    return function(){
+      t += 0x6D2B79F5;
+      let x = Math.imul(t ^ (t >>> 15), 1 | t);
+      x ^= x + Math.imul(x ^ (x >>> 7), 61 | x);
+      return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeOffscreen(w,h){
+    const oc = document.createElement("canvas");
+    oc.width = w; oc.height = h;
+    return oc;
+  }
+
+  // ---------- Scene state ----------
+  let W=0, H=0, DPR=1;
+  let starsFar=[], starsNear=[];
+  let meteors=[];         // estrelas cadentes
+  let nebula = null;
+  let moonTex = null;
+  let t0 = performance.now();
+  let pointer = {x:0, y:0, tx:0, ty:0};
+
+  function resize(){
+    DPR = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
+    W = Math.floor(window.innerWidth * DPR);
+    H = Math.floor(window.innerHeight * DPR);
+    canvas.width = W;
+    canvas.height = H;
+
+    buildNebula();
+    buildMoonTextures();
+    buildStars();
+    meteors.length = 0;
+  }
+  window.addEventListener("resize", resize);
+
+  // Pointer parallax
+  function setPointerFromClient(x,y){
+    const nx = (x / window.innerWidth) * 2 - 1;
+    const ny = (y / window.innerHeight) * 2 - 1;
+    pointer.tx = nx; pointer.ty = ny;
+  }
+  window.addEventListener("mousemove", (e)=> setPointerFromClient(e.clientX, e.clientY));
+  window.addEventListener("touchmove", (e)=>{
+    if(!e.touches || !e.touches[0]) return;
+    setPointerFromClient(e.touches[0].clientX, e.touches[0].clientY);
+  }, {passive:true});
+
+  // ---------- Build background (space + nebula) ----------
+  function buildNebula(){
+    const oc = makeOffscreen(Math.max(900, Math.floor(W*0.9)), Math.max(700, Math.floor(H*0.9)));
+    const octx = oc.getContext("2d");
+
+    const g = octx.createRadialGradient(
+      oc.width*0.35, oc.height*0.35, 0,
+      oc.width*0.45, oc.height*0.45, Math.max(oc.width, oc.height)*0.95
+    );
+    g.addColorStop(0, "#0a0b22");
+    g.addColorStop(0.35, "#07081a");
+    g.addColorStop(0.75, "#040510");
+    g.addColorStop(1, "#02030a");
+    octx.fillStyle = g;
+    octx.fillRect(0,0,oc.width,oc.height);
+
+    // Nebula (sutil)
+    octx.globalCompositeOperation = "screen";
+    for(let i=0;i<14;i++){
+      const x = rand(0, oc.width);
+      const y = rand(0, oc.height);
+      const r = rand(140, 520);
+      const hue = rand(210, 320);
+      const sat = rand(28, 55);
+      const lig = rand(28, 55);
+      const alpha = rand(0.05, 0.13);
+
+      const gg = octx.createRadialGradient(x,y,0, x,y,r);
+      gg.addColorStop(0, `hsla(${hue}, ${sat}%, ${lig}%, ${alpha})`);
+      gg.addColorStop(1, `hsla(${hue}, ${sat}%, ${lig}%, 0)`);
+      octx.fillStyle = gg;
+      octx.beginPath();
+      octx.ellipse(x,y, r*rand(0.6,1.2), r*rand(0.6,1.25), rand(0,Math.PI), 0, Math.PI*2);
+      octx.fill();
+    }
+    octx.globalCompositeOperation = "source-over";
+
+    // Grain leve
+    const img = octx.getImageData(0,0,oc.width,oc.height);
+    const data = img.data;
+    for(let i=0;i<data.length;i+=4){
+      const n = (Math.random()-0.5)*9;
+      data[i]   = clamp(data[i]   + n, 0, 255);
+      data[i+1] = clamp(data[i+1] + n, 0, 255);
+      data[i+2] = clamp(data[i+2] + n, 0, 255);
+    }
+    octx.putImageData(img,0,0);
+
+    nebula = oc;
+  }
+
+  // ---------- Stars (paradas) ----------
+  function buildStars(){
+    starsFar.length = 0;
+    starsNear.length = 0;
+
+    const area = (W*H)/(DPR*DPR);
+    const farCount  = Math.floor(clamp(area / 5200, 260, 720));
+    const nearCount = Math.floor(clamp(area / 12000, 140, 360));
+
+    // Mais "realista": muitas bem pequenas + algumas brilhantes
+    for(let i=0;i<farCount;i++){
+      starsFar.push({
+        x: Math.random(),
+        y: Math.random(),
+        r: rand(0.35, 1.1),
+        a: rand(0.12, 0.55),
+        tw: rand(0.4, 1.2),
+        ph: rand(0, Math.PI*2)
+      });
+    }
+    for(let i=0;i<nearCount;i++){
+      const bright = Math.random() < 0.22;
+      starsNear.push({
+        x: Math.random(),
+        y: Math.random(),
+        r: bright ? rand(1.2, 2.8) : rand(0.8, 2.1),
+        a: bright ? rand(0.55, 1.0) : rand(0.25, 0.7),
+        tw: bright ? rand(0.7, 1.8) : rand(0.5, 1.4),
+        ph: rand(0, Math.PI*2),
+        warm: Math.random() < 0.14,
+        bright
+      });
+    }
+  }
+
+  function drawStars(now){
+    // Far layer
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    for(const s of starsFar){
+      const tw = 0.6 + 0.4*Math.sin(now*0.001*s.tw + s.ph);
+      const alpha = s.a * tw;
+
+      const x = s.x*W;
+      const y = s.y*H;
+
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "rgba(255,255,255,1)";
+      ctx.beginPath();
+      ctx.arc(x, y, s.r*DPR, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Near layer (glow)
+    ctx.save();
+    for(const s of starsNear){
+      const tw = 0.55 + 0.45*Math.sin(now*0.001*s.tw + s.ph);
+      const alpha = s.a * tw;
+
+      const x = s.x*W;
+      const y = s.y*H;
+
+      ctx.globalAlpha = alpha;
+      ctx.shadowBlur = (s.bright ? 18 : 12) * DPR;
+      ctx.shadowColor = s.warm ? "rgba(255,235,205,.70)" : "rgba(200,225,255,.70)";
+      ctx.fillStyle = s.warm ? "rgba(255,248,235,1)" : "rgba(242,250,255,1)";
+      ctx.beginPath();
+      ctx.arc(x, y, s.r*DPR, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- Meteors (estrelas cadentes) ----------
+  function spawnMeteor(){
+    // Aparece próximo ao topo/direita e cruza diagonalmente
+    const side = Math.random();
+    let x, y;
+    if (side < 0.5) {
+      x = rand(W*0.55, W*1.05);
+      y = rand(-H*0.15, H*0.35);
+    } else {
+      x = rand(-W*0.15, W*0.35);
+      y = rand(-H*0.12, H*0.22);
+    }
+
+    const angle = rand(Math.PI*0.62, Math.PI*0.85); // diagonal para baixo/dir
+    const speed = rand(1600, 2800) * DPR;           // rápido
+    const life  = rand(0.35, 0.7);                  // curtinho
+    const len   = rand(140, 340) * DPR;             // rastro
+    const width = rand(1.2, 2.2) * DPR;
+
+    const warm = Math.random() < 0.25;
+
+    meteors.push({
+      x, y,
+      vx: Math.cos(angle)*speed,
+      vy: Math.sin(angle)*speed,
+      len, width,
+      age: 0,
+      life,
+      warm
+    });
+  }
+
+  function updateAndDrawMeteors(dt){
+    // chance dinâmica (poucas, mas frequentes o suficiente)
+    const spawnChance = dt * 0.55; // ~0.55 meteors/seg em média
+    if (Math.random() < spawnChance && meteors.length < 4) spawnMeteor();
+
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+
+    for(let i=meteors.length-1;i>=0;i--){
+      const m = meteors[i];
+      m.age += dt;
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+
+      const t = m.age / m.life;
+      if (t >= 1 || m.x < -W*0.3 || m.x > W*1.3 || m.y > H*1.3) {
+        meteors.splice(i,1);
+        continue;
+      }
+
+      const alpha = (t < 0.2) ? (t/0.2) : (t > 0.85 ? (1-(t-0.85)/0.15) : 1);
+      const headA = 0.85 * alpha;
+      const tailA = 0.0;
+
+      // Direção do rastro
+      const dx = m.vx, dy = m.vy;
+      const mag = Math.hypot(dx,dy) || 1;
+      const ux = dx/mag, uy = dy/mag;
+
+      const x2 = m.x - ux*m.len;
+      const y2 = m.y - uy*m.len;
+
+      // Gradiente do rastro
+      const grad = ctx.createLinearGradient(m.x, m.y, x2, y2);
+      const headColor = m.warm ? "rgba(255,240,220,1)" : "rgba(230,245,255,1)";
+      const glowColor = m.warm ? "rgba(255,210,170,0.7)" : "rgba(160,210,255,0.7)";
+
+      grad.addColorStop(0, headColor);
+      grad.addColorStop(0.12, glowColor);
+      grad.addColorStop(1, "rgba(255,255,255,0)");
+
+      ctx.globalAlpha = headA;
+      ctx.lineWidth = m.width;
+      ctx.lineCap = "round";
+      ctx.shadowBlur = 22*DPR;
+      ctx.shadowColor = glowColor;
+
+      ctx.strokeStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(m.x, m.y);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+
+      // Pontinha brilhante
+      ctx.globalAlpha = 0.55 * alpha;
+      ctx.shadowBlur = 26*DPR;
+      ctx.fillStyle = headColor;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.width*0.9, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- Moon textures ----------
+  function buildMoonTextures(){
+    const moonR = Math.floor(Math.min(W,H) * 0.20);
+    const size = Math.max(520, Math.floor(moonR*2.35));
+
+    const tex = makeOffscreen(size, size);
+    const tctx = tex.getContext("2d");
+    tctx.clearRect(0,0,size,size);
+
+    // Mask circle
+    const mask = makeOffscreen(size, size);
+    const mctx = mask.getContext("2d");
+    mctx.fillStyle = "#fff";
+    mctx.beginPath();
+    mctx.arc(size/2, size/2, moonR, 0, Math.PI*2);
+    mctx.fill();
+
+    tctx.save();
+    tctx.globalCompositeOperation = "source-over";
+    tctx.drawImage(mask,0,0);
+    tctx.globalCompositeOperation = "source-in";
+
+    // Base gradient (quente e suave)
+    const g = tctx.createRadialGradient(size*0.36, size*0.34, 0, size*0.5, size*0.5, moonR*1.25);
+    g.addColorStop(0, "rgba(255, 249, 240, 1)");
+    g.addColorStop(0.55, "rgba(246, 236, 218, 1)");
+    g.addColorStop(1, "rgba(220, 198, 170, 1)");
+    tctx.fillStyle = g;
+    tctx.fillRect(0,0,size,size);
+
+    // Watercolor patches
+    tctx.globalCompositeOperation = "multiply";
+    for(let i=0;i<26;i++){
+      const x = rand(size*0.2, size*0.8);
+      const y = rand(size*0.2, size*0.8);
+      const r = rand(moonR*0.18, moonR*0.60);
+      const gg = tctx.createRadialGradient(x,y,0, x,y,r);
+      gg.addColorStop(0, `rgba(210,190,165,${rand(0.07,0.17)})`);
+      gg.addColorStop(1, `rgba(210,190,165,0)`);
+      tctx.fillStyle = gg;
+      tctx.beginPath();
+      tctx.ellipse(x,y, r*rand(0.7,1.35), r*rand(0.7,1.25), rand(0,Math.PI), 0, Math.PI*2);
+      tctx.fill();
+    }
+    tctx.globalCompositeOperation = "source-in";
+
+    // Craters
+    const seed = Math.floor(Math.random()*1e9);
+    const rng = mulberry32(seed);
+
+    function crater(cx, cy, r){
+      tctx.save();
+
+      // shadow
+      tctx.globalCompositeOperation = "multiply";
+      tctx.globalAlpha = 0.28;
+      tctx.fillStyle = "rgba(170,145,120,1)";
+      tctx.beginPath();
+      tctx.ellipse(cx + r*0.14, cy + r*0.10, r*1.06, r*0.94, rand(0,Math.PI), 0, Math.PI*2);
+      tctx.fill();
+
+      // rim highlight
+      tctx.globalCompositeOperation = "screen";
+      tctx.globalAlpha = 0.18;
+      tctx.fillStyle = "rgba(255,250,240,1)";
+      tctx.beginPath();
+      tctx.ellipse(cx - r*0.10, cy - r*0.10, r*1.02, r*0.92, rand(0,Math.PI), 0, Math.PI*2);
+      tctx.fill();
+
+      // inner depression
+      tctx.globalCompositeOperation = "multiply";
+      tctx.globalAlpha = 0.22;
+      const gg = tctx.createRadialGradient(cx - r*0.1, cy - r*0.1, r*0.2, cx, cy, r);
+      gg.addColorStop(0, "rgba(205,180,155,0.0)");
+      gg.addColorStop(0.7, "rgba(185,160,135,0.35)");
+      gg.addColorStop(1, "rgba(165,140,115,0.55)");
+      tctx.fillStyle = gg;
+      tctx.beginPath();
+      tctx.arc(cx, cy, r, 0, Math.PI*2);
+      tctx.fill();
+
+      tctx.restore();
+    }
+
+    const craterCount = 30;
+    for(let i=0;i<craterCount;i++){
+      const ang = rng()*Math.PI*2;
+      const rad = Math.sqrt(rng()) * moonR * 0.82;
+      const cx = size/2 + Math.cos(ang)*rad;
+      const cy = size/2 + Math.sin(ang)*rad;
+      const r  = (moonR*0.03) + (moonR*0.12 - moonR*0.03) * Math.pow(rng(), 1.2);
+      crater(cx, cy, r);
+    }
+
+    // Paper grain
+    tctx.globalCompositeOperation = "overlay";
+    const img = tctx.getImageData(0,0,size,size);
+    const d = img.data;
+    for(let i=0;i<d.length;i+=4){
+      const n = (rng()-0.5) * 22;
+      d[i]   = clamp(d[i]   + n, 0, 255);
+      d[i+1] = clamp(d[i+1] + n, 0, 255);
+      d[i+2] = clamp(d[i+2] + n, 0, 255);
+    }
+    tctx.putImageData(img,0,0);
+
+    tctx.restore();
+    moonTex = tex;
+  }
+
+  // ---------- Draw Moon (no meio) ----------
+  function drawMoon(now){
+    const moonR = Math.floor(Math.min(W,H) * 0.20);
+    const x = W*0.5 + pointer.x * 18*DPR;
+    const y = H*0.5 + pointer.y * 14*DPR;
+
+    // Halo
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.globalAlpha = 0.62;
+    const halo = ctx.createRadialGradient(x,y, moonR*0.4, x,y, moonR*2.2);
+    halo.addColorStop(0, "rgba(255,245,230,0.20)");
+    halo.addColorStop(0.45, "rgba(220,240,255,0.10)");
+    halo.addColorStop(1, "rgba(160,200,255,0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(x,y, moonR*2.2, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    // Texture
+    const size = moonTex.width;
+    const sx = x - size/2;
+    const sy = y - size/2;
+
+    const wob = 1 + 0.002*Math.sin(now*0.0007);
+
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.scale(wob,wob);
+    ctx.translate(-x,-y);
+
+    // Shade edge
+    ctx.save();
+    ctx.globalCompositeOperation = "multiply";
+    ctx.globalAlpha = 0.55;
+    const shade = ctx.createRadialGradient(x - moonR*0.35, y - moonR*0.35, moonR*0.3, x, y, moonR*1.15);
+    shade.addColorStop(0, "rgba(0,0,0,0)");
+    shade.addColorStop(0.75, "rgba(0,0,0,0.05)");
+    shade.addColorStop(1, "rgba(0,0,0,0.18)");
+    ctx.fillStyle = shade;
+    ctx.beginPath();
+    ctx.arc(x,y, moonR*1.02, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.shadowBlur = 18*DPR;
+    ctx.shadowColor = "rgba(255,245,230,0.18)";
+    ctx.drawImage(moonTex, sx, sy);
+    ctx.restore();
+
+    // Rim highlight
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.globalAlpha = 0.22;
+    const rim = ctx.createRadialGradient(x - moonR*0.2, y - moonR*0.2, moonR*0.2, x, y, moonR*1.05);
+    rim.addColorStop(0, "rgba(255,255,255,0)");
+    rim.addColorStop(0.65, "rgba(255,255,255,0.06)");
+    rim.addColorStop(1, "rgba(255,255,255,0.20)");
+    ctx.fillStyle = rim;
+    ctx.beginPath();
+    ctx.arc(x,y, moonR*1.02, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  // ---------- Background render ----------
+  function drawBackground(now){
+    // Parallax
+    const px = pointer.x * 22 * DPR;
+    const py = pointer.y * 16 * DPR;
+
+    // Draw nebula (cover)
+    const iw = nebula.width, ih = nebula.height;
+    const scale = Math.max(W/iw, H/ih);
+    const dw = iw*scale, dh = ih*scale;
+    const dx = (W - dw)/2 + px*0.35;
+    const dy = (H - dh)/2 + py*0.35;
+    ctx.drawImage(nebula, dx, dy, dw, dh);
+
+    // Vignette
+    ctx.save();
+    const vg = ctx.createRadialGradient(W*0.5, H*0.45, Math.min(W,H)*0.22, W*0.5, H*0.5, Math.max(W,H)*0.78);
+    vg.addColorStop(0, "rgba(0,0,0,0)");
+    vg.addColorStop(1, "rgba(0,0,0,0.58)");
+    ctx.fillStyle = vg;
+    ctx.fillRect(0,0,W,H);
+    ctx.restore();
+
+    // Stars
+    drawStars(now);
+  }
+
+  // ---------- Animation loop ----------
+  let last = performance.now();
+  function frame(now){
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+
+    // Smooth pointer
+    pointer.x = lerp(pointer.x, pointer.tx, 0.06);
+    pointer.y = lerp(pointer.y, pointer.ty, 0.06);
+
+    ctx.clearRect(0,0,W,H);
+
+    drawBackground(now);
+
+    // dreamy mist
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.globalAlpha = 0.08;
+    const driftX = Math.sin(now*0.00018) * 40 * DPR;
+    const driftY = Math.cos(now*0.00014) * 26 * DPR;
+    ctx.filter = "blur(" + (10*DPR) + "px)";
+    const g = ctx.createRadialGradient(W*0.25+driftX, H*0.55+driftY, 0, W*0.25+driftX, H*0.55+driftY, Math.min(W,H)*0.40);
+    g.addColorStop(0, "rgba(170,210,255,0.18)");
+    g.addColorStop(1, "rgba(170,210,255,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+    ctx.restore();
+    ctx.filter = "none";
+
+    // Meteors on top of stars, behind moon looks good (so draw now)
+    updateAndDrawMeteors(dt);
+
+    drawMoon(now);
+
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- Init ----------
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
+
+<!-- mano tomara que de certo, mas essa parte aqui e do botão
+ agora tomara mesmo que de certo ;-; -->
+
+<!-- BOTÃO DE MENSAGEM -->
+
+<!-- =========================
+     UI MENSAGENS (HTML + CSS + JS)
+     Cole TUDO isso no FINAL do seu arquivo (abaixo do seu código atual).
+     ========================= -->
+
+<style>
+/* ========= UI Mensagens (CSS) ========= */
+#msgBtn{
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 9999;
+
+  width: 56px;
+  height: 56px;
+  border-radius: 999px;
+
+  border: 1px solid rgba(255,255,255,.18);
+  background: rgba(10,12,30,.55);
+  backdrop-filter: blur(10px);
+
+  color: rgba(255,255,255,.92);
+  font-size: 22px;
+
+  display: grid;
+  place-items: center;
+
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+
+  box-shadow: 0 10px 30px rgba(0,0,0,.35);
+  transition: transform .15s ease, background .15s ease, border-color .15s ease;
+}
+#msgBtn:hover{
+  background: rgba(18,22,50,.62);
+  border-color: rgba(255,255,255,.26);
+  transform: translateX(-50%) translateY(-1px);
+}
+#msgBtn:active{
+  transform: translateX(-50%) translateY(1px) scale(.99);
+}
+
+/* Overlay */
+#msgOverlay{
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: none; /* abre via JS */
+  place-items: center;
+  padding: 16px;
+
+  background: rgba(0,0,0,.45);
+  backdrop-filter: blur(6px);
+}
+
+/* Painel */
+#msgPanel{
+  width: min(520px, 92vw);
+  border-radius: 18px;
+  border: 1px solid rgba(255,255,255,.16);
+  background: rgba(10,12,30,.70);
+  box-shadow: 0 16px 50px rgba(0,0,0,.45);
+  overflow: hidden;
+  outline: none;
+}
+
+.msgHeader{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap: 12px;
+  padding: 14px 14px 10px;
+  border-bottom: 1px solid rgba(255,255,255,.10);
+}
+
+.msgTitle{
+  font-weight: 700;
+  color: rgba(255,255,255,.95);
+  letter-spacing: .2px;
+}
+.msgSubtitle{
+  margin-top: 2px;
+  font-size: 12px;
+  color: rgba(255,255,255,.70);
+}
+
+.msgClose{
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  border: 1px solid rgba(255,255,255,.14);
+  background: rgba(255,255,255,.06);
+  color: rgba(255,255,255,.9);
+  cursor: pointer;
+}
+.msgClose:hover{
+  background: rgba(255,255,255,.10);
+}
+
+.msgBody{
+  padding: 14px;
+  min-height: 84px;
+  color: rgba(255,255,255,.92);
+  line-height: 1.45;
+  font-size: 14px;
+  white-space: pre-wrap; /* suporta \n */
+}
+
+.msgActions{
+  display:flex;
+  gap: 10px;
+  padding: 0 14px 14px;
+}
+
+.msgAction{
+  flex: 1;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255,255,255,.16);
+  background: rgba(255,255,255,.08);
+  color: rgba(255,255,255,.92);
+  cursor: pointer;
+}
+.msgAction:hover{
+  background: rgba(255,255,255,.12);
+}
+.msgAction.ghost{
+  background: rgba(255,255,255,.05);
+}
+
+.msgHint{
+  padding: 0 14px 14px;
+  font-size: 12px;
+  color: rgba(255,255,255,.65);
+}
+.msgHint code{
+  padding: 2px 6px;
+  border-radius: 10px;
+  border: 1px solid rgba(255,255,255,.14);
+  background: rgba(255,255,255,.06);
+  color: rgba(255,255,255,.82);
+}
+</style>
+
+<!-- ========= UI Mensagens (HTML) ========= -->
+<button id="msgBtn" type="button" aria-label="Abrir mensagens" title="Mensagens">
+  <span aria-hidden="true">💬</span>
+</button>
+
+<div id="msgOverlay" aria-hidden="true">
+  <div id="msgPanel" role="dialog" aria-modal="true" aria-labelledby="msgTitle" tabindex="-1">
+    <div class="msgHeader">
+      <div>
+        <div id="msgTitle" class="msgTitle">Mensagens</div>
+        <div class="msgSubtitle">Clique em “Próxima” para trocar</div>
+      </div>
+      <button id="msgClose" type="button" class="msgClose" aria-label="Fechar">✕</button>
+    </div>
+
+    <div id="msgBody" class="msgBody"></div>
+
+    <div class="msgActions">
+      <button id="msgNext" type="button" class="msgAction">Próxima</button>
+      <button id="msgRandom" type="button" class="msgAction ghost">Aleatória</button>
+    </div>
+
+    
+  </div>
+</div>
+
+<script>
+/* ========= UI Mensagens (JS) =========
+   Você pode colar este <script> no final do arquivo.
+   Se o seu projeto já tem um <script>, você pode colar SÓ o conteúdo
+   deste bloco lá dentro também.
+*/
+
+/**
+ * ✅ EDITE AQUI SUAS MENSAGENS:
+ * - Cada item do array é uma mensagem.
+ * - Pode usar quebras de linha com "\n".
+ */
+const MESSAGES = [
+  "Acordar pensando em você já é meu café, minha energia divina, minha alegria constante amor <3",
+"Nana AMAAAAAAAA hawkzinho mais que tudo e acha hawkzinho mais lindinho que tudo mais lindo que a lua :]]]",
+"Seu abraço é o lugar onde o mundo faz sentido na minha vida meu amor🏠🤍",
+"Voce e minha lua amavel e cheriosa meu bem :D",
+"Teu cheiro ficou no meu moletom/camisa, e agora ele é meu perfume favorito minha rainha <3.",
+"Raven, sua risada e sua voz sao minhas melodias favoritas dos meus dias bons e faz meus dias ruins serem os melhores possiveis meu amor :}.",
+"Nana te ama em silêncio, em barulho, em tudo. 🔥",
+"Que a gente nunca perca a vontade de se escolher todo dia meu amor :( me escolha todo dia meu amorzinho EU TE AMO TANTO MEU AMOR :(( )))",
+"Hawkzinho, VOCE E A MINHA poesia que não cabe em livro, cabe totalmente em minha alma meu amor <3.",
+"Voce e meu céu, minha vida, meu tudo, meu paraiso, entre o céu e voce eu sempre iria preferir voce amor <33333",
+"meu amor... tem noites em que eu acordo no meio do escuro e a primeira coisa que minha alma e espirito faz é procurar o seu nome no silêncio, como se ele fosse uma bússola desesperada tentando encontrar o único lugar no mundo onde eu consigo descansar a cabeça e esquecer que um dia eu fui só um garotinho perdido antes de você me chamar de seu.",
+"MEU Hawkzinho, eu já tentei explicar isso de mil jeitos diferentes e formas meu bem, mas nunca sai direito porque a verdade é que você não cabe em palavras meramente humanas amor, não cabe em frase, não cabe em nada que tente te descrever sem ser o próprio ato de te amar feito um louco que encontrou na sua mão a única coisa que vale a pena segurar enquanto o resto do mundo desaba ^^ ",
+];
+
+let msgIndex = 0;
+
+// Elementos
+const msgBtn = document.getElementById("msgBtn");
+const msgOverlay = document.getElementById("msgOverlay");
+const msgPanel = document.getElementById("msgPanel");
+const msgBody = document.getElementById("msgBody");
+const msgClose = document.getElementById("msgClose");
+const msgNext = document.getElementById("msgNext");
+const msgRandom = document.getElementById("msgRandom");
+
+// Renderiza a mensagem no painel
+function renderMessage(index){
+  if (!MESSAGES.length){
+    msgBody.textContent = "Nenhuma mensagem cadastrada. Adicione itens no array MESSAGES.";
+    return;
+  }
+  msgIndex = (index + MESSAGES.length) % MESSAGES.length;
+  msgBody.textContent = MESSAGES[msgIndex]; // suporta \n via CSS white-space: pre-wrap
+}
+
+function openMessages(){
+  renderMessage(msgIndex);
+  msgOverlay.style.display = "grid";
+  msgOverlay.setAttribute("aria-hidden", "false");
+  msgPanel.focus();
+}
+
+function closeMessages(){
+  msgOverlay.style.display = "none";
+  msgOverlay.setAttribute("aria-hidden", "true");
+}
+
+// Eventos
+msgBtn.addEventListener("click", openMessages);
+msgClose.addEventListener("click", closeMessages);
+
+msgNext.addEventListener("click", () => {
+  renderMessage(msgIndex + 1);
+});
+
+msgRandom.addEventListener("click", () => {
+  const r = Math.floor(Math.random() * Math.max(1, MESSAGES.length));
+  renderMessage(r);
+});
+
+// Fecha clicando fora do painel
+msgOverlay.addEventListener("click", (e) => {
+  if (e.target === msgOverlay) closeMessages();
+});
+
+// Fecha com ESC
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && msgOverlay.style.display === "grid") {
+    closeMessages();
+  }
+});
+
+// Inicial
+renderMessage(0);
+</script>
